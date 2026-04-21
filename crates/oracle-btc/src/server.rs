@@ -140,21 +140,19 @@ async fn attest(
         store.save()?;
     }
 
-    // Build the BIP-340 signature for (contract_id || maturity || bucket)
-    // using the pre-committed nonce. secp256k1 does not currently expose a
-    // "sign with pre-committed nonce" primitive, so we sign over the
-    // canonical message and return only the s-scalar. The announcement's
-    // nonce R lets the caller reconstruct the full (R, s) sig.
+    // Build the BIP-340 signature for (contract_id || maturity_height ||
+    // bucket) using the pre-committed announced nonce.
     let nonce_sk = SecretKey::from_slice(&rec.nonce_sk)?;
     let msg = outcome_message(&req.contract_id, rec.maturity_height, bucket);
-
-    // For the MVP we sign using secp256k1::sign_schnorr_with_aux_rand's
-    // internal nonce derivation; this produces an R independent of our
-    // announced R, which means the pre-commit cannot be honoured yet.
-    // Full implementation: reproduce the BIP-340 sign routine with
-    // `nonce_sk` forced as k. This is flagged as an MVP stub.
-    let _ = (nonce_sk, msg);
-    let s_scalar = [0u8; 32]; // TODO: real BIP-340 sign with fixed nonce
+    let sig = hrd_contract_btc::adaptor::sign_with_fixed_nonce(
+        &s.key.secp,
+        &s.key.keypair.secret_key(),
+        &nonce_sk,
+        &msg,
+    )?;
+    // The announcement committed the nonce R; `sig.as_ref()[32..]` is the
+    // scalar `s_i` such that `s_i·G == T_i` (the anticipation point).
+    let s_scalar: [u8; 32] = sig.as_ref()[32..].try_into().unwrap();
 
     Ok(Json(Attestation {
         contract_id: req.contract_id,

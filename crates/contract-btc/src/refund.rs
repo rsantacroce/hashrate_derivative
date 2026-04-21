@@ -46,7 +46,7 @@ mod tests {
     use super::*;
     use crate::bucket::BucketGrid;
     use bitcoin::hashes::Hash;
-    use bitcoin::{ScriptBuf, Txid, XOnlyPublicKey};
+    use bitcoin::{ScriptBuf, Txid};
     use secp256k1::{Secp256k1, SecretKey};
 
     #[test]

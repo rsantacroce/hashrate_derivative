@@ -1,0 +1,31 @@
+[package]
+name = "hrd-oracle-btc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "hrd-oracle-btc"
+path = "src/main.rs"
+
+[lib]
+name = "hrd_oracle_btc"
+path = "src/lib.rs"
+
+[dependencies]
+hrd-contract-btc = { path = "../contract-btc" }
+bitcoin = { workspace = true }
+secp256k1 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+reqwest = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+async-trait = "0.1"

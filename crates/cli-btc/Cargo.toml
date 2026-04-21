@@ -1,0 +1,25 @@
+[package]
+name = "hrd-cli-btc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "hrd-btc"
+path = "src/main.rs"
+
+[dependencies]
+hrd-contract-btc = { path = "../contract-btc" }
+bitcoin = { workspace = true }
+secp256k1 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

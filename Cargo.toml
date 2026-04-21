@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/contract", "crates/oracle", "crates/cli"]
+members = [
+    "crates/contract", "crates/oracle", "crates/cli",
+    "crates/contract-btc", "crates/oracle-btc", "crates/cli-btc",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +14,7 @@ authors = ["Rob Santacroce <roberto@santacroce.xyz>"]
 [workspace.dependencies]
 elements = "0.26"
 elements-miniscript = "0.4"
+bitcoin = { version = "0.32", features = ["rand-std", "serde"] }
 secp256k1 = { version = "0.29", features = ["rand", "std", "global-context"] }
 bitcoin_hashes = "0.14"
 hex = { version = "0.4", features = ["serde"] }

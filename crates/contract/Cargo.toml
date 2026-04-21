@@ -1,0 +1,19 @@
+[package]
+name = "hrd-contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+elements.workspace = true
+elements-miniscript.workspace = true
+secp256k1.workspace = true
+bitcoin_hashes.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true

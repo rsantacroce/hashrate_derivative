@@ -9,6 +9,7 @@
 pub mod adaptor;
 pub mod announcement;
 pub mod bucket;
+pub mod ceremony;
 pub mod cet;
 pub mod funding;
 pub mod params;

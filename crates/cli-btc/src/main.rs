@@ -1,33 +1,44 @@
 //! `hrd-btc` — Bitcoin DLC orchestrator.
 //!
-//! Stitches together the contract-btc library into the offer/accept/sign
-//! ceremony and on-chain settlement. Like the Liquid `hrd`, this CLI does
-//! not talk to a Bitcoin node directly: funding, broadcast, and UTXO
-//! selection are delegated to `bitcoin-cli` or a wallet of choice.
+//! Stitches together the `contract-btc` library into the offer / accept /
+//! sign ceremony and on-chain settlement. The CLI does not talk to a
+//! Bitcoin node directly: funding, broadcast, and UTXO selection are
+//! delegated to `bitcoin-cli` or a wallet of choice. In particular the
+//! 2-of-2 funding UTXO must be created externally (the user sends
+//! `2 · collateral + fees` sats to the address printed by `hrd-btc
+//! address`), then its outpoint + amount is passed into `offer`.
 //!
-//! Subcommands (MVP scope — bodies stubbed where adaptor crypto is not
-//! yet implemented):
+//! Subcommands:
 //!   keygen      Generate a funding keypair.
 //!   announce    Ask the oracle for an announcement for a fresh contract.
 //!   new         Create a contract.json from params + announcement.
 //!   address     Print the 2-of-2 funding address.
-//!   offer       Build offer.json (CET adaptor sigs + refund partial sig).
-//!   accept      From an offer.json, build accept.json.
-//!   sign        From an accept.json, build sign.json (funding witnesses).
-//!   execute     Given attestation.json, broadcast the matching CET.
-//!   refund      After the delay, broadcast the refund tx.
+//!   offer       Miner: adaptor-sign every CET + partial-sign refund.
+//!   accept      Buyer: verify offer, produce matching bundle.
+//!   sign        Miner: verify accept, emit ack.
+//!   execute     Given attestation.json, assemble + emit the winning CET hex.
+//!   refund      After the delay, assemble + emit the refund tx hex.
 //!   simulate    Dry-run the payoff for any realized value.
 
 use anyhow::{Context, Result};
-use bitcoin::{Network, ScriptBuf, XOnlyPublicKey};
+use bitcoin::{Amount, Network, OutPoint, ScriptBuf, Txid, XOnlyPublicKey};
 use clap::{Parser, Subcommand};
 use hrd_contract_btc::{
-    announcement::Announcement, bucket::BucketGrid, compute_split, funding, ContractParams,
+    announcement::{Announcement, Attestation},
+    bucket::BucketGrid,
+    ceremony::{
+        assemble_cet, assemble_refund, sign_all_adaptor, sign_refund_partial,
+        verify_all_adaptor, verify_refund_partial_sig, FundingUtxo,
+    },
+    compute_split, funding,
+    session::{Accept, FundingRef, Offer, Sign},
+    ContractParams,
 };
 use secp256k1::{rand::rngs::OsRng, Keypair, Secp256k1, SecretKey};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 #[derive(Parser)]
 #[command(name = "hrd-btc", about = "Bitcoin DLC hashrate derivative CLI")]
@@ -70,6 +81,10 @@ enum Cmd {
     Offer {
         #[arg(long, default_value = "contract.json")] contract: PathBuf,
         #[arg(long)] funding_sk: PathBuf,
+        #[arg(long)] funding_txid: String,
+        #[arg(long)] funding_vout: u32,
+        #[arg(long)] funding_amount: u64,
+        #[arg(long, default_value_t = 1000)] fee_sats: u64,
         #[arg(long, default_value = "offer.json")] out: PathBuf,
     },
     Accept {
@@ -82,19 +97,18 @@ enum Cmd {
         #[arg(long, default_value = "contract.json")] contract: PathBuf,
         #[arg(long, default_value = "offer.json")] offer: PathBuf,
         #[arg(long, default_value = "accept.json")] accept: PathBuf,
-        #[arg(long)] funding_sk: PathBuf,
         #[arg(long, default_value = "sign.json")] out: PathBuf,
     },
     Execute {
         #[arg(long, default_value = "contract.json")] contract: PathBuf,
+        #[arg(long, default_value = "offer.json")] offer: PathBuf,
+        #[arg(long, default_value = "accept.json")] accept: PathBuf,
         #[arg(long)] attestation: PathBuf,
-        #[arg(long)] funding_txid: String,
-        #[arg(long)] funding_vout: u32,
     },
     Refund {
         #[arg(long, default_value = "contract.json")] contract: PathBuf,
-        #[arg(long)] funding_txid: String,
-        #[arg(long)] funding_vout: u32,
+        #[arg(long, default_value = "offer.json")] offer: PathBuf,
+        #[arg(long, default_value = "accept.json")] accept: PathBuf,
     },
     Simulate {
         #[arg(long, default_value = "contract.json")] contract: PathBuf,
@@ -128,11 +142,23 @@ async fn main() -> Result<()> {
                          &miner_funding_xonly, &buyer_funding_xonly, &network, &out)
         }
         Cmd::Address { contract } => show_address(&contract),
-        Cmd::Offer { .. }   => ceremony_stub("offer"),
-        Cmd::Accept { .. }  => ceremony_stub("accept"),
-        Cmd::Sign { .. }    => ceremony_stub("sign"),
-        Cmd::Execute { .. } => ceremony_stub("execute"),
-        Cmd::Refund { .. }  => ceremony_stub("refund"),
+        Cmd::Offer { contract, funding_sk, funding_txid, funding_vout,
+                     funding_amount, fee_sats, out } => {
+            offer_cmd(&contract, &funding_sk, &funding_txid, funding_vout,
+                      funding_amount, fee_sats, &out)
+        }
+        Cmd::Accept { contract, offer, funding_sk, out } => {
+            accept_cmd(&contract, &offer, &funding_sk, &out)
+        }
+        Cmd::Sign { contract, offer, accept, out } => {
+            sign_cmd(&contract, &offer, &accept, &out)
+        }
+        Cmd::Execute { contract, offer, accept, attestation } => {
+            execute_cmd(&contract, &offer, &accept, &attestation)
+        }
+        Cmd::Refund { contract, offer, accept } => {
+            refund_cmd(&contract, &offer, &accept)
+        }
         Cmd::Simulate { contract, realized } => simulate(&contract, realized),
     }
 }
@@ -194,8 +220,6 @@ fn destination_to_script(s: &str, net: Network) -> Result<ScriptBuf> {
     Ok(a.script_pubkey())
 }
 
-use std::str::FromStr;
-
 #[allow(clippy::too_many_arguments)]
 fn new_contract(
     announcement: &Path,
@@ -244,6 +268,19 @@ fn load_contract(path: &Path) -> Result<ContractFile> {
     Ok(serde_json::from_str(&s)?)
 }
 
+fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    let s = fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(serde_json::from_str(&s)?)
+}
+
+fn load_sk(path: &Path) -> Result<SecretKey> {
+    let hex_str = fs::read_to_string(path)
+        .with_context(|| format!("reading key file {}", path.display()))?;
+    let bytes = hex::decode(hex_str.trim()).context("key file is not hex")?;
+    Ok(SecretKey::from_slice(&bytes)?)
+}
+
 fn show_address(path: &Path) -> Result<()> {
     let cf = load_contract(path)?;
     let net = network_from(&cf.network)?;
@@ -273,9 +310,212 @@ fn simulate(path: &Path, realized: i64) -> Result<()> {
     Ok(())
 }
 
+fn funding_ref(txid: &str, vout: u32, amount_sats: u64, fee_sats: u64) -> Result<FundingRef> {
+    let txid = Txid::from_str(txid).context("parsing funding_txid")?;
+    Ok(FundingRef {
+        outpoint: OutPoint::new(txid, vout),
+        amount_sats,
+        fee_sats,
+    })
+}
+
+fn funding_utxo(fr: &FundingRef) -> FundingUtxo {
+    FundingUtxo {
+        outpoint: fr.outpoint,
+        amount: Amount::from_sat(fr.amount_sats),
+    }
+}
+
+fn offer_cmd(
+    contract: &Path,
+    funding_sk_path: &Path,
+    funding_txid: &str,
+    funding_vout: u32,
+    funding_amount: u64,
+    fee_sats: u64,
+    out: &Path,
+) -> Result<()> {
+    let cf = load_contract(contract)?;
+    let sk = load_sk(funding_sk_path)?;
+    let secp = Secp256k1::new();
+    let kp = Keypair::from_secret_key(&secp, &sk);
+    anyhow::ensure!(
+        kp.x_only_public_key().0 == cf.params.miner_funding_xonly,
+        "funding_sk does not match miner_funding_xonly in contract"
+    );
+
+    let fr = funding_ref(funding_txid, funding_vout, funding_amount, fee_sats)?;
+    let fu = funding_utxo(&fr);
+
+    let adaptor_bundle = sign_all_adaptor(
+        &secp, &cf.params, &cf.announcement, &fu, fee_sats, &sk,
+    )?;
+    let refund_sig = sign_refund_partial(&secp, &cf.params, &fu, fee_sats, &kp)?;
+
+    let offer = Offer {
+        params: cf.params,
+        funding: fr,
+        miner_adaptor_sigs: adaptor_bundle,
+        miner_refund_sig: refund_sig,
+    };
+    fs::write(out, serde_json::to_string_pretty(&offer)?)?;
+    println!("offer written to {} ({} adaptor sigs + 1 refund sig)",
+             out.display(), offer.miner_adaptor_sigs.sigs.len());
+    Ok(())
+}
+
+fn accept_cmd(
+    contract: &Path,
+    offer_path: &Path,
+    funding_sk_path: &Path,
+    out: &Path,
+) -> Result<()> {
+    let cf = load_contract(contract)?;
+    let offer: Offer = load_json(offer_path)?;
+    anyhow::ensure!(
+        offer.params.contract_id == cf.params.contract_id,
+        "offer/contract contract_id mismatch"
+    );
+    let sk = load_sk(funding_sk_path)?;
+    let secp = Secp256k1::new();
+    let kp = Keypair::from_secret_key(&secp, &sk);
+    anyhow::ensure!(
+        kp.x_only_public_key().0 == cf.params.buyer_funding_xonly,
+        "funding_sk does not match buyer_funding_xonly in contract"
+    );
+
+    let fu = funding_utxo(&offer.funding);
+
+    // Verify miner's adaptor sigs + refund partial before committing our own.
+    verify_all_adaptor(
+        &secp, &cf.params, &cf.announcement, &fu, offer.funding.fee_sats,
+        &cf.params.miner_funding_xonly, &offer.miner_adaptor_sigs,
+    ).context("miner's adaptor sigs did not verify")?;
+    verify_refund_partial_sig(
+        &secp, &cf.params, &fu, offer.funding.fee_sats,
+        &cf.params.miner_funding_xonly, &offer.miner_refund_sig,
+    ).context("miner's refund partial sig did not verify")?;
+
+    let buyer_adaptor = sign_all_adaptor(
+        &secp, &cf.params, &cf.announcement, &fu, offer.funding.fee_sats, &sk,
+    )?;
+    let buyer_refund = sign_refund_partial(
+        &secp, &cf.params, &fu, offer.funding.fee_sats, &kp,
+    )?;
+
+    let accept = Accept {
+        contract_id: cf.params.contract_id,
+        buyer_adaptor_sigs: buyer_adaptor,
+        buyer_refund_sig: buyer_refund,
+    };
+    fs::write(out, serde_json::to_string_pretty(&accept)?)?;
+    println!("accept written to {} (verified miner's bundle; signed ours)",
+             out.display());
+    Ok(())
+}
+
+fn sign_cmd(
+    contract: &Path,
+    offer_path: &Path,
+    accept_path: &Path,
+    out: &Path,
+) -> Result<()> {
+    let cf = load_contract(contract)?;
+    let offer: Offer = load_json(offer_path)?;
+    let accept: Accept = load_json(accept_path)?;
+    anyhow::ensure!(
+        accept.contract_id == cf.params.contract_id,
+        "accept/contract contract_id mismatch"
+    );
+    let secp = Secp256k1::new();
+    let fu = funding_utxo(&offer.funding);
+
+    verify_all_adaptor(
+        &secp, &cf.params, &cf.announcement, &fu, offer.funding.fee_sats,
+        &cf.params.buyer_funding_xonly, &accept.buyer_adaptor_sigs,
+    ).context("buyer's adaptor sigs did not verify")?;
+    verify_refund_partial_sig(
+        &secp, &cf.params, &fu, offer.funding.fee_sats,
+        &cf.params.buyer_funding_xonly, &accept.buyer_refund_sig,
+    ).context("buyer's refund partial sig did not verify")?;
+
+    let sign = Sign {
+        contract_id: cf.params.contract_id,
+        ack: true,
+    };
+    fs::write(out, serde_json::to_string_pretty(&sign)?)?;
+    println!("sign written to {} (accept verified; both sides have complete sigs)",
+             out.display());
+    Ok(())
+}
+
+fn execute_cmd(
+    contract: &Path,
+    offer_path: &Path,
+    accept_path: &Path,
+    attestation_path: &Path,
+) -> Result<()> {
+    let cf = load_contract(contract)?;
+    let offer: Offer = load_json(offer_path)?;
+    let accept: Accept = load_json(accept_path)?;
+    let attestation: Attestation = load_json(attestation_path)?;
+    let secp = Secp256k1::new();
+    let fu = funding_utxo(&offer.funding);
+
+    let tx = assemble_cet(
+        &secp,
+        &cf.params,
+        &fu,
+        offer.funding.fee_sats,
+        &offer.miner_adaptor_sigs,
+        &accept.buyer_adaptor_sigs,
+        &attestation,
+    )?;
+
+    print_tx(&tx, "cet");
+    Ok(())
+}
+
+fn refund_cmd(
+    contract: &Path,
+    offer_path: &Path,
+    accept_path: &Path,
+) -> Result<()> {
+    let cf = load_contract(contract)?;
+    let offer: Offer = load_json(offer_path)?;
+    let accept: Accept = load_json(accept_path)?;
+    let secp = Secp256k1::new();
+    let fu = funding_utxo(&offer.funding);
+
+    let tx = assemble_refund(
+        &secp,
+        &cf.params,
+        &fu,
+        offer.funding.fee_sats,
+        &offer.miner_refund_sig,
+        &accept.buyer_refund_sig,
+    )?;
+    print_tx(&tx, "refund");
+    Ok(())
+}
+
+fn print_tx(tx: &bitcoin::Transaction, label: &str) {
+    use bitcoin::consensus::encode::serialize_hex;
+    println!("{label} txid: {}", tx.compute_txid());
+    println!("{label} locktime: {}", tx.lock_time.to_consensus_u32());
+    for (i, o) in tx.output.iter().enumerate() {
+        println!("  out[{i}]: {} sats → {}", o.value.to_sat(), o.script_pubkey);
+    }
+    println!("{label} raw hex:");
+    println!("{}", serialize_hex(tx));
+    println!();
+    println!("broadcast with: bitcoin-cli sendrawtransaction <hex>");
+}
+
+// Unused now; kept as the escape hatch if a subcommand fails to wire.
+#[allow(dead_code)]
 fn ceremony_stub(name: &str) -> Result<()> {
     anyhow::bail!(
-        "subcommand `{name}` depends on schnorr adaptor-sig implementation \
-         which is a skeleton in this MVP — see crates/contract-btc/src/adaptor.rs"
+        "subcommand `{name}` not implemented — see contract-btc/src/ceremony.rs"
     )
 }

@@ -7,20 +7,18 @@ is required.
 - Design rationale: [ARCHITECTURE-BITCOIN.md](ARCHITECTURE-BITCOIN.md)
 - Liquid version: [ARCHITECTURE.md](ARCHITECTURE.md), [README.md](README.md)
 
-## Status — MVP scaffold
+## Status — MVP functional
 
-**Builds and runs; the ceremony crypto is a skeleton.** The design,
-message types, crate layout, bucket/payoff math, oracle announcement
-publishing, funding-address derivation, CET and refund builders, and
-CLI subcommand surface are all in place and tested (16 tests green).
+Schnorr adaptor signatures, BIP-341 tapscript sighashing, and the full
+offer / accept / sign / execute / refund ceremony are implemented and
+exercised by 23 tests in `contract-btc`. A live smoke test against the
+oracle produces broadcast-ready CET and refund transactions with witnesses
+that carry valid BIP-340 signatures under both parties' funding keys.
 
-The `sign_adaptor / verify_adaptor / decrypt_adaptor / extract_oracle_scalar`
-bodies in `crates/contract-btc/src/adaptor.rs` are deliberately stubbed
-pending a careful implementation with BIP-340 parity handling — see the
-module docs for why. The same applies to the `/attest` endpoint's
-BIP-340-sign-with-fixed-nonce routine in `hrd-oracle-btc`.
-
-Everything non-crypto can be exercised today.
+The one piece still punted is coordinated funding-tx construction: the
+user creates the 2-of-2 funding UTXO externally (with `bitcoin-cli`)
+and passes its outpoint + amount into `hrd-btc offer`. PSBT-based
+cooperative funding would be the natural follow-up.
 
 ## What's in the box (new this branch)
 
@@ -80,22 +78,25 @@ hrd-btc address
 hrd-btc simulate --realized 125000000
 ```
 
-`hrd-btc offer`, `accept`, `sign`, `execute`, `refund` currently return
-"not yet implemented" — they depend on the adaptor-sig code. Implementing
-them against the API shape in `session.rs` is the next step.
+## Ceremony walkthrough
 
-## Regtest walkthrough (when ceremony lands)
-
-Skeleton — filling in when the adaptor crypto ships. The shape will be:
-
-1. Spin up a `bitcoind -regtest` and mine 101 blocks to fund both wallets.
-2. `hrd-oracle-btc --source stub:N` with a realized value that lands mid-grid.
-3. Miner: `hrd-btc announce` → `hrd-btc new` → `hrd-btc offer`. Share
-   `offer.json` with buyer.
-4. Buyer: verify offer → `hrd-btc accept`. Share `accept.json` with miner.
-5. Miner: `hrd-btc sign`. Funding tx goes on-chain.
-6. At maturity: `hrd-btc execute --attestation …` on either side.
-7. Alternatively (if oracle silent): `hrd-btc refund` after the timelock.
+1. `hrd-oracle-btc --source stub:N` — oracle online.
+2. `hrd-btc keygen` (both sides) → xonly funding keys.
+3. `hrd-btc announce …` → `announcement.json` (shared).
+4. `hrd-btc new …` → `contract.json` (shared).
+5. `hrd-btc address` → 2-of-2 funding address. User sends
+   `2·collateral + fee` sats to it externally. Record `<txid, vout,
+   amount>` of the resulting UTXO.
+6. Miner: `hrd-btc offer --funding-sk miner.sk --funding-txid <…>
+   --funding-vout <…> --funding-amount <…>` → `offer.json`.
+7. Buyer: `hrd-btc accept --funding-sk buyer.sk` (verifies miner's
+   bundle, produces buyer's) → `accept.json`.
+8. Miner: `hrd-btc sign` (verifies buyer's bundle) → `sign.json`.
+9. At maturity, either side: `POST /attest` to the oracle →
+   `attestation.json`. Then `hrd-btc execute --attestation …` emits
+   the signed CET hex for external broadcast.
+10. Or, past `maturity + refund_delay`: `hrd-btc refund` emits the
+    signed refund hex.
 
 ## Why Bitcoin vs. Liquid?
 
